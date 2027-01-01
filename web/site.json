@@ -11,7 +11,7 @@
   "meta": {
     "visual_profile": "neon-particle",
     "demo_source": "docs/demo-results.json",
-    "implementation_version": "0.2.0"
+    "implementation_version": "0.3.0"
   },
   "hero": {
     "eyebrow": {
@@ -163,8 +163,8 @@
           "en": "Canonical CSV and what the input must be"
         },
         "body": {
-          "zh": "没有配置文件，行为只由输入格式和命令行参数决定。canonical CSV 的表头必须是 model,item,judge,run,score（多余列忽略，顺序无关）；设计必须完全交叉且平衡，否则会被拒绝并点名缺了什么。promptfoo 需要重复维度（--repeat n，n ≥ 2）和至少 2 个判分 provider；Inspect 需要 epoch 重复（--epochs n，n ≥ 2），且每个样本被 2 个以上 scorer 打过——指向一个目录时会把它里面的 .eval 日志和 `inspect log convert` 写出的 .json 日志一起合并。",
-          "en": "There is no config file; behavior follows from the input format and the command line flags. The canonical CSV header must be model,item,judge,run,score (extra columns ignored, order irrelevant), and the design must be fully crossed and balanced or it is rejected with the missing cells named. promptfoo needs a repetition dimension (--repeat n, n >= 2) and at least 2 grading providers; Inspect needs epoch repeats (--epochs n, n >= 2) with every sample scored by more than one scorer; pointing it at a directory merges the .eval logs it holds together with the .json logs `inspect log convert` writes."
+          "zh": "没有配置文件，行为只由输入格式和命令行参数决定。canonical CSV 的表头必须是 model,item,judge,run,score（多余列忽略，顺序无关）；设计必须完全交叉且平衡，否则会被拒绝并点名缺了什么。promptfoo 需要重复维度（--repeat n，n ≥ 2）和至少 2 个判分 provider，带失败标记的行（success: false、error、failureReason，或组件 error / pass: false）会被拒绝；Inspect 需要 epoch 重复（--epochs n，n ≥ 2），且每个样本被 2 个以上 scorer 打过，状态不是 success、带 error 头或样本带 error 的日志会被拒绝——指向一个目录时会合并其中的 .eval 与 `inspect log convert` 写出的 .json 日志，同名的两份内容一致时只读一次，不一致则报错点名两个文件。`ingest --out` 与 `report --out` 拒绝把输出写到输入文件（含符号链接、硬链接和自带示例数据），并先写临时文件再原子替换，失败时旧文件保持原样。",
+          "en": "There is no config file; behavior follows from the input format and the command line flags. The canonical CSV header must be model,item,judge,run,score (extra columns ignored, order irrelevant), and the design must be fully crossed and balanced or it is rejected with the missing cells named. promptfoo needs a repetition dimension (--repeat n, n >= 2) and at least 2 grading providers; rows flagged as failed (success: false, error, failureReason, or a component with error / pass: false) are refused. Inspect needs epoch repeats (--epochs n, n >= 2) with every sample scored by more than one scorer; logs whose header status is not success or carries an error, and samples carrying an error, are rejected; pointing it at a directory merges the .eval logs with the .json logs `inspect log convert` writes, reading a same-stem pair once when both agree and failing naming both files when they differ. `ingest --out` and `report --out` refuse a destination that resolves to the input file (including symlinks, hardlinks and the bundled demo data), and publish through a temporary file so a failed write leaves the previous file intact."
         },
         "code": "model,item,judge,run,score\nspark-open,item-001,judge-a,1,38.4\nspark-open,item-001,judge-b,1,39.1"
       },
@@ -174,8 +174,8 @@
           "en": "What the estimator assumes"
         },
         "body": {
-          "zh": "估计算法是经典交叉随机效应 ANOVA（AIAG MSA），需要完全交叉的平衡设计。有界分数（0/1，或 1–5）在极端取值下会偏离正态假设，本版不对此做校正；方差分量估计为负时按 AIAG 惯例截断到 0。judge 只有 2–3 个时再现性估计的抽样波动较大，gauge 给出的分量要按这个精度读。",
-          "en": "The estimator is a classical crossed random-effects ANOVA (AIAG MSA) and needs a fully crossed, balanced design. Bounded scores (0/1, or 1-5) depart from normality at the extremes and this release does not correct for that; components that estimate below zero are clamped to zero, the AIAG convention. With only 2-3 judges the reproducibility estimate is noisy, so read the components gauge prints with that precision in mind."
+          "zh": "估计算法是经典交叉随机效应 ANOVA（AIAG MSA），需要完全交叉的平衡设计。有界分数（0/1，或 1–5）在极端取值下会偏离正态假设，本版不对此做校正；方差分量估计为负时按 AIAG 惯例截断到 0。judge 只有 2–3 个时再现性估计的抽样波动较大，gauge 给出的分量要按这个精度读。compare 和 report 打印 delta 与判定限时共用精度：如果默认四舍五入会让 REAL 判定看起来像两个相等的数，两者会一起提高小数位，直到打印出的不等式与判定一致。",
+          "en": "The estimator is a classical crossed random-effects ANOVA (AIAG MSA) and needs a fully crossed, balanced design. Bounded scores (0/1, or 1-5) depart from normality at the extremes and this release does not correct for that; components that estimate below zero are clamped to zero, the AIAG convention. With only 2-3 judges the reproducibility estimate is noisy, so read the components gauge prints with that precision in mind. compare and report print a delta and its decision limit at a shared precision: when default rounding would make a REAL verdict look like two equal numbers, both gain decimals until the printed inequality agrees with the verdict."
         },
         "code": "deltagauge gauge runs.csv\ndeltagauge compare model-a model-b runs.csv"
       }
@@ -187,8 +187,8 @@
       "en": "Recorded run"
     },
     "note": {
-      "zh": "真实终端输出，录自 tag v0.1.0 的仓库检出，并在 v0.2.0 上逐条复验：下面五条命令的输出没有变化（Python 3.13.12，不联网、不调用模型）。示例数据集是合成的：它被生成成恰好带 1.0 分均值差和已知的 judge / run 噪声，只用来演示流程——它不是任何已发布的 benchmark 结果，39 和 40 只是标签，不是真实分数。",
-      "en": "Real terminal output, recorded from a checkout at tag v0.1.0 and re-verified command by command on v0.2.0, where the output of all five commands is unchanged (Python 3.13.12, no network, no model calls). The demo dataset is synthetic: it is generated to carry a one-point mean gap plus known judge and run noise, purely to demonstrate the flow. It is not a published benchmark result, and 39 and 40 are labels, not real scores."
+      "zh": "真实终端输出，录自 tag v0.1.0 的仓库检出，并在 v0.3.0 上逐条复验：下面五条命令的输出没有变化（Python 3.13.12，不联网、不调用模型）。示例数据集是合成的：它被生成成恰好带 1.0 分均值差和已知的 judge / run 噪声，只用来演示流程——它不是任何已发布的 benchmark 结果，39 和 40 只是标签，不是真实分数。",
+      "en": "Real terminal output, recorded from a checkout at tag v0.1.0 and re-verified command by command on v0.3.0, where the output of all five commands is unchanged (Python 3.13.12, no network, no model calls). The demo dataset is synthetic: it is generated to carry a one-point mean gap plus known judge and run noise, purely to demonstrate the flow. It is not a published benchmark result, and 39 and 40 are labels, not real scores."
     },
     "source": "https://github.com/SuperMarioYL/deltagauge/blob/main/docs/demo-results.json",
     "steps": [

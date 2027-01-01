@@ -9,7 +9,7 @@
 ### 把质量工程的 gauge R&R 搬进模型评测：拆出重复性与再现性，直接告诉你这个分差是不是噪声。
 
 [![CI](https://github.com/SuperMarioYL/deltagauge/actions/workflows/ci.yml/badge.svg)](https://github.com/SuperMarioYL/deltagauge/actions/workflows/ci.yml)
-[![Version](https://img.shields.io/badge/version-0.2.0-blue?style=flat-square)](./VERSION)
+[![Version](https://img.shields.io/badge/version-0.3.0-blue?style=flat-square)](./VERSION)
 [![Python](https://img.shields.io/badge/python-3.12%2B-3776AB?style=flat-square&logo=python&logoColor=white)](https://www.python.org/)
 [![Method](https://img.shields.io/badge/method-AIAG%20gauge%20R%26R-8957E5?style=flat-square)](./docs/demo-results.json)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green?style=flat-square)](./LICENSE)
@@ -160,6 +160,10 @@ spark-open-vs-qwen3.8-flash-next.csv
 
 `compare` 的 delta 方向是 `MODEL_A - MODEL_B`；判定规则只有一条：`|delta| > decision_limit` 为 REAL，否则 NOISE。
 
+如果四舍五入会让打印出的 delta 与判定限和判定结果矛盾（例如 REAL 却显示成两个相等的数），`compare` 和 `report` 会把两者一起提高到同一精度再打印，直到数字本身也满足这条不等式。
+
+`ingest --out` 与 `report --out` 会拒绝把输出写到输入文件本身（包括符号链接、硬链接，以及不传 `RUN_DATA` 时指向自带的示例数据），并先把完整结果写到目标目录的临时文件再原子替换；写到一半失败时临时文件会被删掉，原来的文件保持不变。
+
 ## 能力与边界
 
 | 工具 | 负责什么 | 与 DeltaGauge 的关系 |
@@ -188,9 +192,9 @@ spark-open,item-001,judge-b,1,39.1
 - 至少 2 道题、2 个 judge、2 次重复（重复性来自 run，再现性来自 judge）；
 - 每个 `model × item × judge × run` cell 恰好一条分数，设计完全交叉且平衡。
 
-**promptfoo**：导出里必须有重复维度（`promptfoo eval --repeat n`，n ≥ 2），并且至少有 2 个判分 provider（每个断言的 `provider:`，或 `defaultTest.options.provider`）。只有一次执行、或只有一个判分 provider 的导出会被拒绝，并提示要补哪个参数。
+**promptfoo**：导出里必须有重复维度（`promptfoo eval --repeat n`，n ≥ 2），并且至少有 2 个判分 provider（每个断言的 `provider:`，或 `defaultTest.options.provider`）。只有一次执行、或只有一个判分 provider 的导出会被拒绝，并提示要补哪个参数。带失败标记的结果行（`success: false`、非空的 `failureReason` 或 `error`）以及带 `error` 或 `pass: false` 组件的行也会被拒绝，并点名出问题的行和失败原因——失败执行不会被当作 0 分导入。
 
-**Inspect**：日志里必须有 epoch 重复（`inspect eval <task> --epochs n`，n ≥ 2），且样本被 2 个以上 scorer 打过（`sample.scores` 的每个键就是一个 judge）。也可以直接指向一个目录，把多个模型的日志合并起来再 `compare`——目录里的 `.eval` 压缩日志和 `inspect log convert` 写出的 `.json` 日志会一起读进来。
+**Inspect**：日志里必须有 epoch 重复（`inspect eval <task> --epochs n`，n ≥ 2），且样本被 2 个以上 scorer 打过（`sample.scores` 的每个键就是一个 judge）。也可以直接指向一个目录，把多个模型的日志合并起来再 `compare`——目录里的 `.eval` 压缩日志和 `inspect log convert` 写出的 `.json` 日志会一起读进来。日志头的 `status` 必须是 `success` 且不能带 `error`，样本带非空 `error` 也会被拒绝；同一目录里的 `<stem>.eval` 与转换出的 `<stem>.json` 内容一致时只读一次（优先 `.eval`），不一致会报错并点名这两个文件。
 
 ## 付费
 

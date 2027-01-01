@@ -9,7 +9,7 @@
 ### Gauge R&R, transplanted into model evaluation: split the score variance into repeatability and reproducibility, and get told whether the delta is noise.
 
 [![CI](https://github.com/SuperMarioYL/deltagauge/actions/workflows/ci.yml/badge.svg)](https://github.com/SuperMarioYL/deltagauge/actions/workflows/ci.yml)
-[![Version](https://img.shields.io/badge/version-0.2.0-blue?style=flat-square)](./VERSION)
+[![Version](https://img.shields.io/badge/version-0.3.0-blue?style=flat-square)](./VERSION)
 [![Python](https://img.shields.io/badge/python-3.12%2B-3776AB?style=flat-square&logo=python&logoColor=white)](https://www.python.org/)
 [![Method](https://img.shields.io/badge/method-AIAG%20gauge%20R%26R-8957E5?style=flat-square)](./docs/demo-results.json)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green?style=flat-square)](./LICENSE)
@@ -189,6 +189,16 @@ The recording script is [`docs/demo.tape`](./docs/demo.tape) and re-renders with
 `compare` reports `MODEL_A - MODEL_B`, and the rule is a single line:
 `|delta| > decision_limit` is REAL, otherwise NOISE.
 
+If rounding would make the printed delta and decision limit contradict the verdict
+(a REAL shown as two equal numbers), `compare` and `report` print both at a shared
+higher precision until the numbers themselves satisfy the rule.
+
+`ingest --out` and `report --out` refuse a destination that resolves to the input
+file itself (including a symlink, a hardlink, or the bundled demo dataset when
+`RUN_DATA` is omitted), and stage the complete artifact in a temporary file beside
+the destination before publishing it atomically; if the write fails, the temporary
+file is removed and the previous file is left untouched.
+
 ## Capability and boundaries
 
 | Tool | What it owns | Its relation to DeltaGauge |
@@ -226,13 +236,19 @@ spark-open,item-001,judge-b,1,39.1
 **promptfoo**: the export needs a repetition dimension (`promptfoo eval --repeat n`, n >= 2)
 and at least 2 grading providers (a `provider:` on an assertion, or
 `defaultTest.options.provider`). An export with a single execution, or a single grading
-provider, is refused with the flag that would fix it.
+provider, is refused with the flag that would fix it. Result rows flagged as failed
+(`success: false`, a non-empty `failureReason` or `error`) and rows with a component
+carrying `error` or `pass: false` are refused with the offending row and failure reason
+named; a failed execution is never imported as a zero score.
 
 **Inspect**: the log needs epoch repeats (`inspect eval <task> --epochs n`, n >= 2) and every
 sample scored by more than one scorer (each key in `sample.scores` is a judge). You can also
 point it at a directory, which merges one log per model so that `compare` becomes answerable;
 the zipped `.eval` logs and the `.json` logs an explicit `inspect log convert` writes are read
-together.
+together. The log header's `status` must be `success` with no `error`, and a sample carrying
+a non-null `error` is rejected. When a directory holds both `<stem>.eval` and its converted
+`<stem>.json`, the log is read once (preferring `.eval`); if the two representations
+disagree, the import fails naming both files.
 
 ## Pricing
 

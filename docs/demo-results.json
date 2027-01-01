@@ -1,23 +1,36 @@
 {
   "product": "deltagauge",
-  "version": "0.1.0",
-  "recorded_at": "2026-10-24",
-  "recorded_from": "repository checkout at tag v0.1.0",
+  "version": "0.3.0",
+  "recorded_at": "2027-01-02",
+  "recorded_from": "repository checkout at v0.3.0",
   "environment": {
     "install": "uv sync",
     "python": "3.13.12",
-    "platform": "macOS 27.0.0 arm64",
+    "platform": "macOS 27.3.0 arm64",
     "network": "none required",
     "model_calls": "none"
   },
   "input": {
     "path": "examples/spark-open-vs-qwen3.8-flash-next.csv",
-    "columns": ["model", "item", "judge", "run", "score"],
+    "columns": [
+      "model",
+      "item",
+      "judge",
+      "run",
+      "score"
+    ],
     "rows": 1854,
     "design": {
-      "models": ["spark-open", "qwen3.8-flash-next"],
+      "models": [
+        "spark-open",
+        "qwen3.8-flash-next"
+      ],
       "items": 103,
-      "judges": ["judge-a", "judge-b", "judge-c"],
+      "judges": [
+        "judge-a",
+        "judge-b",
+        "judge-c"
+      ],
       "runs": 3,
       "balanced": true,
       "score_min": 3.3,
@@ -82,7 +95,9 @@
       "exit_code": 0,
       "artifact": "report.md",
       "artifact_bytes": 2015,
-      "output": ["wrote report.md"]
+      "output": [
+        "wrote report.md"
+      ]
     }
   ],
   "demo_recording": {
@@ -98,6 +113,33 @@
     "The decomposition needs a balanced, fully crossed model x item x judge x run design; unbalanced exports are rejected with the missing cells named.",
     "The decision limit is the instrument's own 95% measurement limit (z * total GRR). It is a resolution limit, not the standard error of a mean over items.",
     "DeltaGauge runs no evaluations: no model calls, no judge implementation, no harness.",
-    "The hosted eval CI gate is a v0.2 product decision; v0.1 ships no service, account or billing code."
+    "The hosted eval CI gate is a product direction for a later release; this release ships no service, account or billing code."
+  ],
+  "steps": [
+    {
+      "command": "deltagauge describe",
+      "exit_code": 0,
+      "output": "spark-open-vs-qwen3.8-flash-next.csv\n2 models, 103 items, 3 judges, 3 runs = 1,854 observations, balanced\n models   qwen3.8-flash-next, spark-open\n items    item-001 … item-103\n judges   judge-a, judge-b, judge-c\n runs     1, 2, 3\n score    3.3 … 77.1"
+    },
+    {
+      "command": "deltagauge gauge",
+      "exit_code": 0,
+      "output": " variance component                          SD   variance   % of total\n ──────────────────────────────────────────────────────────────────────\n Repeatability (same judge, same item)    0.499      0.249        0.10%\n Reproducibility (judge to judge)         0.436      0.190        0.07%\n Item x judge interaction                 0.201      0.040        0.02%\n Part-to-part (model x item)             16.175    261.629       99.82%\n Total GRR                                0.692      0.479        0.18%\n Total variation                         16.190    262.108      100.00%\n%GRR  0.18% of the variance, 4.28% of the study variation\ndecision limit  ±1.4"
+    },
+    {
+      "command": "deltagauge compare spark-open qwen3.8-flash-next",
+      "exit_code": 0,
+      "output": "delta = -1.0    decision limit = ±1.4    verdict: NOISE\n\n spark-open           39.0\n qwen3.8-flash-next   40.0"
+    },
+    {
+      "command": "deltagauge ingest examples/spark-open-vs-qwen3.8-flash-next.csv --from csv --out runs.csv",
+      "exit_code": 0,
+      "output": "wrote runs.csv\n2 models, 103 items, 3 judges, 3 runs = 1,854 observations, balanced"
+    },
+    {
+      "command": "deltagauge report --out report.md",
+      "exit_code": 0,
+      "output": "wrote report.md"
+    }
   ]
 }
