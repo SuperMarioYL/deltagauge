@@ -3,9 +3,13 @@
 from __future__ import annotations
 
 import csv
+import os
+import tempfile
+from collections.abc import Iterator
+from contextlib import contextmanager
 from enum import Enum
 from pathlib import Path
-from typing import NoReturn
+from typing import NoReturn, TextIO
 
 import typer
 from pydantic import ValidationError
@@ -20,7 +24,7 @@ from deltagauge.importers import csv as csv_runs
 from deltagauge.importers import inspect as inspect_logs
 from deltagauge.importers import promptfoo
 from deltagauge.model import CANONICAL_COLUMNS, Design, RunSet, validation_message
-from deltagauge.report import format_score, format_share, render_report
+from deltagauge.report import format_comparison, format_score, format_share, render_report
 
 DEMO_DATASET = "spark-open-vs-qwen3.8-flash-next.csv"
 
@@ -104,6 +108,7 @@ def ingest(
     ),
 ) -> None:
     """Normalize an export from any supported source into the canonical run set CSV."""
+    _refuse_output_over_input(out, run_data)
     run_set = _import_run_set(run_data, source)
     _write_canonical_csv(out, run_set)
     console.print(f"wrote [bold]{escape(str(out))}[/bold]")
@@ -142,10 +147,11 @@ def compare(
     except ValueError as error:
         _fail(str(error))
 
+    delta_text, limit_text = format_comparison(delta.delta, delta.decision_limit, delta.verdict)
     colour = "green" if delta.verdict == "REAL" else "yellow"
     console.print(
-        f"delta = {format_score(delta.delta)}    "
-        f"decision limit = ±{format_score(delta.decision_limit)}    "
+        f"delta = {delta_text}    "
+        f"decision limit = ±{limit_text}    "
         f"verdict: [{colour}]{delta.verdict}[/{colour}]"
     )
 
@@ -168,6 +174,10 @@ def report(
     ),
 ) -> None:
     """Emit the error budget and its REAL / NOISE verdicts as a Markdown artifact."""
+    if out is not None:
+        input_path = run_data if run_data is not None else _demo_dataset()
+        if input_path is not None:
+            _refuse_output_over_input(out, input_path)
     label, run_set = _load_run_set(run_data)
     markdown = render_report(run_set, data_source=label)
 
@@ -175,7 +185,8 @@ def report(
         typer.echo(markdown)
         return
     try:
-        out.write_text(markdown, encoding="utf-8")
+        with _atomic_text_writer(out) as handle:
+            handle.write(markdown)
     except OSError as error:
         _fail(str(error))
     console.print(f"wrote [bold]{escape(str(out))}[/bold]")
@@ -195,6 +206,45 @@ def _import_run_set(path: Path, source: Source) -> RunSet:
         _fail(str(error))
 
 
+def _refuse_output_over_input(out: Path, input_path: Path) -> None:
+    """Refuse an ``--out`` that resolves to the run data this command reads."""
+    if _same_file(out, input_path):
+        _fail(
+            f"refusing to overwrite the input {input_path} with --out {out}: "
+            "they resolve to the same file"
+        )
+
+
+def _same_file(first: Path, second: Path) -> bool:
+    try:
+        if first.exists() and second.exists():
+            return os.path.samefile(first, second)
+    except OSError:
+        pass
+    return first.resolve(strict=False) == second.resolve(strict=False)
+
+
+@contextmanager
+def _atomic_text_writer(destination: Path) -> Iterator[TextIO]:
+    """Stage an artifact beside ``destination`` and publish it with ``os.replace``.
+
+    A failed write or publish removes the temporary file, leaving any previous
+    file at ``destination`` byte-for-byte untouched.
+    """
+    descriptor, temporary_name = tempfile.mkstemp(
+        dir=destination.parent, prefix=f".{destination.name}.", suffix=".tmp"
+    )
+    temporary = Path(temporary_name)
+    try:
+        with os.fdopen(descriptor, "w", encoding="utf-8", newline="") as handle:
+            yield handle
+            handle.flush()
+        os.replace(temporary, destination)
+    except BaseException:
+        temporary.unlink(missing_ok=True)
+        raise
+
+
 def _write_canonical_csv(path: Path, run_set: RunSet) -> None:
     """Write the canonical CSV, sorted so one run set always writes the same file.
 
@@ -202,7 +252,7 @@ def _write_canonical_csv(path: Path, run_set: RunSet) -> None:
     file decomposes to the same error budget.
     """
     try:
-        with path.open("w", newline="", encoding="utf-8") as handle:
+        with _atomic_text_writer(path) as handle:
             writer = csv.writer(handle)
             writer.writerow(CANONICAL_COLUMNS)
             for observation in sorted(

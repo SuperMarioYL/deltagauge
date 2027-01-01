@@ -10,6 +10,10 @@ calls, no network and no external binaries.
 from __future__ import annotations
 
 import json
+import os
+import shlex
+import subprocess
+import sys
 import zipfile
 from itertools import product
 from pathlib import Path
@@ -682,10 +686,13 @@ def _gfm_cells(row: str) -> list[str]:
 
 
 def test_verdict_values_keep_the_printed_inequality_consistent(
-    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    import deltagauge.cli as cli_module
     import deltagauge.report as report_module
 
+    fixture = _write_csv(tmp_path / "fixture.csv", _crossed())
+    runner = CliRunner()
     colliding = [
         (-1.04, 1.0256, "REAL"),
         (1.04, 1.030147, "REAL"),
@@ -696,31 +703,169 @@ def test_verdict_values_keep_the_printed_inequality_consistent(
         delta_text, limit_text = format_comparison(delta, limit, verdict)
         assert abs(float(delta_text)) > float(limit_text), (delta, limit, delta_text, limit_text)
 
-        monkeypatch.setattr(
-            report_module,
-            "compare_all",
-            lambda _run_set, d=delta, lim=limit, v=verdict: (
-                Delta(
-                    model_a="model-a",
-                    model_b="model-b",
-                    score_a=40.0,
-                    score_b=40.0 - d,
-                    delta=d,
-                    decision_limit=lim,
-                    verdict=v,
-                ),
-            ),
+        comparison = Delta(
+            model_a="model-a",
+            model_b="model-b",
+            score_a=40.0,
+            score_b=40.0 - delta,
+            delta=delta,
+            decision_limit=limit,
+            verdict=verdict,
         )
+        monkeypatch.setattr(report_module, "compare_all", lambda _run_set, c=comparison: (c,))
         markdown = report_module.render_report(_crossed(), data_source="fixture.csv")
         row = next(line for line in markdown.splitlines() if "**REAL**" in line)
         cells = _gfm_cells(row)
         assert len(cells) == 7
         assert abs(float(cells[4].lstrip("+"))) > float(cells[5].lstrip("±"))
 
+        monkeypatch.setattr(cli_module, "compare_models", lambda *_args, c=comparison: c)
+        compared = runner.invoke(app, ["compare", "model-a", "model-b", str(fixture)])
+        assert compared.exit_code == 0, compared.output
+        line = next(row for row in compared.output.splitlines() if row.startswith("delta = "))
+        printed = line.split()
+        assert printed[2] == delta_text
+        assert printed[6] == f"±{limit_text}"
+        assert abs(float(printed[2])) > float(printed[6].lstrip("±"))
+        assert "REAL" in line
+
     assert format_comparison(-1.1, 1.0, "REAL") == ("-1.1", "1.0")
     assert format_comparison(0.8, 1.0, "NOISE") == ("0.800", "1.0")
     assert format_comparison(1.2, 1.0, "REAL") == ("1.2", "1.0")
     assert format_comparison(4.6, 5.6, "NOISE") == ("4.6", "5.6")
+
+
+def test_output_path_cannot_overwrite_the_input_file(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    runner = CliRunner()
+    runs = _write_csv(tmp_path / "runs.csv", _crossed())
+    rows = runs.read_text(encoding="utf-8").splitlines()
+    rows[0] += ",note"
+    runs.write_text("\n".join(f"{row},keep" for row in rows) + "\n", encoding="utf-8")
+    original = runs.read_bytes()
+
+    collided = runner.invoke(app, ["report", str(runs), "--out", str(runs)])
+    assert collided.exit_code == 1
+    flat = "".join(collided.output.split())
+    assert "refusingtooverwritetheinput" in flat
+    assert str(runs) in flat
+    assert runs.read_bytes() == original
+    assert runner.invoke(app, ["gauge", str(runs)]).exit_code == 0
+
+    symlink = tmp_path / "symlink.csv"
+    symlink.symlink_to(runs)
+    linked = runner.invoke(app, ["report", str(runs), "--out", str(symlink)])
+    assert linked.exit_code == 1
+    assert runs.read_bytes() == original
+
+    hardlink = tmp_path / "hardlink.csv"
+    os.link(runs, hardlink)
+    linked = runner.invoke(app, ["report", str(runs), "--out", str(hardlink)])
+    assert linked.exit_code == 1
+    assert runs.read_bytes() == original
+
+    demo_before = DEMO_CSV.read_bytes()
+    demo = runner.invoke(app, ["report", "--out", str(DEMO_CSV)])
+    assert demo.exit_code == 1
+    assert DEMO_CSV.read_bytes() == demo_before
+
+    export = tmp_path / "evals.json"
+    export.write_text(json.dumps(_promptfoo_export(("model-a", "model-b"))), encoding="utf-8")
+    export_before = export.read_bytes()
+    ingested = runner.invoke(
+        app, ["ingest", str(export), "--from", "promptfoo", "--out", str(export)]
+    )
+    assert ingested.exit_code == 1
+    assert export.read_bytes() == export_before
+    assert json.loads(export.read_text(encoding="utf-8"))
+
+    default_dir = tmp_path / "default_out"
+    default_dir.mkdir()
+    default_runs = default_dir / "runs.csv"
+    default_runs.write_bytes(original)
+    monkeypatch.chdir(default_dir)
+    defaulted = runner.invoke(app, ["ingest", "runs.csv"])
+    assert defaulted.exit_code == 1
+    assert default_runs.read_bytes() == original
+    assert ",keep" in default_runs.read_text(encoding="utf-8")
+
+    control_csv = _write_csv(tmp_path / "ctl.csv", _crossed())
+    control_bytes = control_csv.read_bytes()
+    report_path = tmp_path / "report.md"
+    reported = runner.invoke(app, ["report", str(control_csv), "--out", str(report_path)])
+    assert reported.exit_code == 0, reported.output
+    assert "DeltaGauge error budget" in report_path.read_text(encoding="utf-8")
+    assert control_csv.read_bytes() == control_bytes
+
+    control_export = tmp_path / "evals_ctl.json"
+    control_export.write_text(
+        json.dumps(_promptfoo_export(("model-a", "model-b"))), encoding="utf-8"
+    )
+    control_export_bytes = control_export.read_bytes()
+    control_out = tmp_path / "out_ctl.csv"
+    control_ingest = runner.invoke(
+        app,
+        ["ingest", str(control_export), "--from", "promptfoo", "--out", str(control_out)],
+    )
+    assert control_ingest.exit_code == 0, control_ingest.output
+    assert control_out.read_text(encoding="utf-8").startswith("model,item,judge,run,score")
+    assert control_export.read_bytes() == control_export_bytes
+
+
+def _run_with_file_limit(arguments: list[str]) -> subprocess.CompletedProcess[str]:
+    env = dict(os.environ)
+    env["PYTHONDONTWRITEBYTECODE"] = "1"
+    env["PYTHONPATH"] = os.pathsep.join(
+        part for part in (str(REPO_ROOT / "src"), env.get("PYTHONPATH")) if part
+    )
+    command = shlex.join([sys.executable, "-m", "deltagauge.cli", *arguments])
+    return subprocess.run(
+        ["bash", "-c", f"ulimit -f 1; exec {command}"],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+
+def test_failed_output_write_preserves_the_previous_artifact(tmp_path: Path) -> None:
+    runner = CliRunner()
+    runs = tmp_path / "runs.csv"
+    _write_csv(runs, _crossed())
+
+    replaced = runner.invoke(app, ["ingest", str(DEMO_CSV), "--from", "csv", "--out", str(runs)])
+    assert replaced.exit_code == 0, replaced.output
+    complete = runs.read_bytes()
+    assert complete.startswith(b"model,item,judge,run,score")
+    assert len(complete.splitlines()) == 1855
+    assert sorted(path.name for path in tmp_path.iterdir()) == ["runs.csv"]
+
+    failed = _run_with_file_limit(["ingest", str(DEMO_CSV), "--from", "csv", "--out", str(runs)])
+    assert failed.returncode != 0
+    assert runs.read_bytes() == complete
+    assert sorted(path.name for path in tmp_path.iterdir()) == ["runs.csv"]
+    assert runner.invoke(app, ["gauge", str(runs)]).exit_code == 0
+
+    report_path = tmp_path / "report.md"
+    reported = runner.invoke(app, ["report", str(runs), "--out", str(report_path)])
+    assert reported.exit_code == 0, reported.output
+    previous_report = report_path.read_bytes()
+    assert b"DeltaGauge error budget" in previous_report
+    assert sorted(path.name for path in tmp_path.iterdir()) == ["report.md", "runs.csv"]
+
+    failed_report = _run_with_file_limit(["report", str(runs), "--out", str(report_path)])
+    assert failed_report.returncode != 0
+    assert report_path.read_bytes() == previous_report
+    assert sorted(path.name for path in tmp_path.iterdir()) == ["report.md", "runs.csv"]
+
+    absent = tmp_path / "absent.csv"
+    failed_absent = _run_with_file_limit(
+        ["ingest", str(DEMO_CSV), "--from", "csv", "--out", str(absent)]
+    )
+    assert failed_absent.returncode != 0
+    assert not absent.exists()
+    assert sorted(path.name for path in tmp_path.iterdir()) == ["report.md", "runs.csv"]
 
 
 def test_report_escapes_backslashes_before_pipes() -> None:
