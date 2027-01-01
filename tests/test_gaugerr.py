@@ -21,6 +21,7 @@ from typer.testing import CliRunner
 from deltagauge.cli import app
 from deltagauge.gaugerr import (
     DECISION_QUANTILE,
+    Delta,
     compare,
     compare_all,
     error_budget,
@@ -30,7 +31,7 @@ from deltagauge.importers import csv as csv_runs
 from deltagauge.importers import inspect as inspect_logs
 from deltagauge.importers import promptfoo
 from deltagauge.model import Observation, RunSet
-from deltagauge.report import render_report
+from deltagauge.report import format_comparison, render_report
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 DEMO_CSV = REPO_ROOT / "examples" / "spark-open-vs-qwen3.8-flash-next.csv"
@@ -143,32 +144,73 @@ def _inspect_log(
     items: int = 2,
     epochs: int = 2,
     judges: int = 2,
+    status: str = "success",
+    header_error: object = None,
+    sample_error: object = None,
 ) -> bytes:
     """An Inspect ``.eval`` archive: a header plus one sample per item and epoch."""
     gauges = [f"judge-{letter}" for letter in "abc"[:judges]]
     import io
 
+    header: dict[str, object] = {"version": 2, "status": status, "eval": {"model": model}}
+    if header_error is not None:
+        header["error"] = header_error
+
     buffer = io.BytesIO()
     with zipfile.ZipFile(buffer, "w") as archive:
-        archive.writestr(
-            "header.json",
-            json.dumps({"version": 2, "status": "success", "eval": {"model": model}}),
-        )
+        archive.writestr("header.json", json.dumps(header))
+        sample_index = 0
         for item_index, epoch in product(range(1, items + 1), range(1, epochs + 1)):
-            archive.writestr(
-                f"samples/item-{item_index:03d}_{epoch}.json",
-                json.dumps(
-                    {
-                        "id": f"item-{item_index:03d}",
-                        "epoch": epoch,
-                        "scores": {
-                            judge: {"value": 39.0 + index + epoch / 10}
-                            for index, judge in enumerate(gauges)
-                        },
-                    }
-                ),
-            )
+            sample: dict[str, object] = {
+                "id": f"item-{item_index:03d}",
+                "epoch": epoch,
+                "scores": {
+                    judge: {"value": 39.0 + index + epoch / 10}
+                    for index, judge in enumerate(gauges)
+                },
+            }
+            if sample_error is not None and sample_index == 0:
+                sample["error"] = sample_error
+            archive.writestr(f"samples/item-{item_index:03d}_{epoch}.json", json.dumps(sample))
+            sample_index += 1
     return buffer.getvalue()
+
+
+def _inspect_json_log(
+    *,
+    model: str = "spark-open",
+    items: int = 2,
+    epochs: int = 2,
+    judges: int = 2,
+    status: str = "success",
+    header_error: object = None,
+    sample_error: object = None,
+    score_shift: float = 0.0,
+) -> dict:
+    """The plain ``.json`` form ``inspect log convert`` writes for an Inspect log."""
+    gauges = [f"judge-{letter}" for letter in "abc"[:judges]]
+    document: dict[str, object] = {
+        "version": 2,
+        "status": status,
+        "eval": {"model": model},
+        "samples": [
+            {
+                "id": f"item-{item_index:03d}",
+                "epoch": epoch,
+                "scores": {
+                    judge: {"value": 39.0 + index + epoch / 10 + score_shift}
+                    for index, judge in enumerate(gauges)
+                },
+            }
+            for item_index in range(1, items + 1)
+            for epoch in range(1, epochs + 1)
+        ],
+    }
+    if header_error is not None:
+        document["error"] = header_error
+    if sample_error is not None:
+        document["samples"][0]["error"] = sample_error  # type: ignore[index]
+    return document
 
 
 def _write_csv(path: Path, run_set: RunSet) -> Path:
@@ -613,3 +655,274 @@ def test_every_version_surface_names_the_same_release() -> None:
         if line.startswith("## ")
     ]
     assert headings[0] == f"## {version}"
+
+
+# --- v0.3: verdict rendering, failed logs and report escaping ----------------
+
+
+def _gfm_cells(row: str) -> list[str]:
+    """Split a GFM table row into cells; a backslash escapes the next character."""
+    cells: list[str] = []
+    current: list[str] = []
+    index = 0
+    while index < len(row):
+        char = row[index]
+        if char == "\\" and index + 1 < len(row):
+            current.append(row[index + 1])
+            index += 2
+            continue
+        if char == "|":
+            cells.append("".join(current).strip())
+            current = []
+        else:
+            current.append(char)
+        index += 1
+    cells.append("".join(current).strip())
+    return cells[1:-1]
+
+
+def test_verdict_values_keep_the_printed_inequality_consistent(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import deltagauge.report as report_module
+
+    colliding = [
+        (-1.04, 1.0256, "REAL"),
+        (1.04, 1.030147, "REAL"),
+        (5.6125, 5.607989, "REAL"),
+        (0.9999, 0.9998, "REAL"),
+    ]
+    for delta, limit, verdict in colliding:
+        delta_text, limit_text = format_comparison(delta, limit, verdict)
+        assert abs(float(delta_text)) > float(limit_text), (delta, limit, delta_text, limit_text)
+
+        monkeypatch.setattr(
+            report_module,
+            "compare_all",
+            lambda _run_set, d=delta, lim=limit, v=verdict: (
+                Delta(
+                    model_a="model-a",
+                    model_b="model-b",
+                    score_a=40.0,
+                    score_b=40.0 - d,
+                    delta=d,
+                    decision_limit=lim,
+                    verdict=v,
+                ),
+            ),
+        )
+        markdown = report_module.render_report(_crossed(), data_source="fixture.csv")
+        row = next(line for line in markdown.splitlines() if "**REAL**" in line)
+        cells = _gfm_cells(row)
+        assert len(cells) == 7
+        assert abs(float(cells[4].lstrip("+"))) > float(cells[5].lstrip("±"))
+
+    assert format_comparison(-1.1, 1.0, "REAL") == ("-1.1", "1.0")
+    assert format_comparison(0.8, 1.0, "NOISE") == ("0.800", "1.0")
+    assert format_comparison(1.2, 1.0, "REAL") == ("1.2", "1.0")
+    assert format_comparison(4.6, 5.6, "NOISE") == ("4.6", "5.6")
+
+
+def test_report_escapes_backslashes_before_pipes() -> None:
+    for name in (r"mod\|el-a", "mod|el-a", "mod\npipe"):
+        markdown = render_report(_crossed(models=(name, "model-b")), data_source="escape.csv")
+        row = next(line for line in markdown.splitlines() if "model-b" in line and "NOISE" in line)
+        cells = _gfm_cells(row)
+        assert len(cells) == 7, row
+        assert {cells[0], cells[1]} == {name.replace("\n", " ").replace("\r", " "), "model-b"}
+        assert cells[6] == "**NOISE**"
+
+
+def test_inspect_directory_does_not_double_read_converted_log(tmp_path: Path) -> None:
+    runner = CliRunner()
+    paired = tmp_path / "paired"
+    paired.mkdir()
+    eval_bytes = _inspect_log(model="model-a")
+    (paired / "model-a.eval").write_bytes(eval_bytes)
+    (paired / "model-a.json").write_text(
+        json.dumps(_inspect_json_log(model="model-a")), encoding="utf-8"
+    )
+
+    single = tmp_path / "single"
+    single.mkdir()
+    (single / "model-a.eval").write_bytes(eval_bytes)
+    eval_csv = tmp_path / "eval.csv"
+    pair_csv = tmp_path / "pair.csv"
+    assert (
+        runner.invoke(
+            app, ["ingest", str(single), "--from", "inspect", "--out", str(eval_csv)]
+        ).exit_code
+        == 0
+    )
+    result = runner.invoke(
+        app, ["ingest", str(paired), "--from", "inspect", "--out", str(pair_csv)]
+    )
+    assert result.exit_code == 0, result.output
+    assert pair_csv.read_bytes() == eval_csv.read_bytes()
+
+    loaded = inspect_logs.load(paired)
+    assert loaded.design.models == ("model-a",)
+    assert len(loaded.observations) == 8
+
+    json_only = tmp_path / "json-only"
+    json_only.mkdir()
+    (json_only / "model-a.json").write_text(
+        json.dumps(_inspect_json_log(model="model-a")), encoding="utf-8"
+    )
+    assert len(inspect_logs.load(json_only).observations) == 8
+
+    merged = tmp_path / "merged"
+    merged.mkdir()
+    (merged / "model-a.eval").write_bytes(eval_bytes)
+    (merged / "model-b.json").write_text(
+        json.dumps(_inspect_json_log(model="model-b")), encoding="utf-8"
+    )
+    merged_set = inspect_logs.load(merged)
+    assert merged_set.design.models == ("model-a", "model-b")
+    assert len(merged_set.observations) == 16
+
+    conflicting = tmp_path / "conflicting"
+    conflicting.mkdir()
+    (conflicting / "model-a.eval").write_bytes(eval_bytes)
+    (conflicting / "model-a.json").write_text(
+        json.dumps(_inspect_json_log(model="model-a", score_shift=1.0)), encoding="utf-8"
+    )
+    with pytest.raises(ValueError) as failure:
+        inspect_logs.load(conflicting)
+    message = str(failure.value)
+    assert "model-a.eval" in message and "model-a.json" in message
+    no_csv = tmp_path / "conflicting.csv"
+    failed = runner.invoke(
+        app, ["ingest", str(conflicting), "--from", "inspect", "--out", str(no_csv)]
+    )
+    assert failed.exit_code != 0
+    assert not no_csv.exists()
+
+    empty = tmp_path / "empty"
+    empty.mkdir()
+    with pytest.raises(ValueError, match=r"no \.eval or \.json logs"):
+        inspect_logs.load(empty)
+
+
+def test_inspect_failed_or_incomplete_logs_are_rejected(tmp_path: Path) -> None:
+    runner = CliRunner()
+    cases = [
+        ("failed.eval", _inspect_log(status="error", header_error={"message": "boom"}), "error"),
+        ("cancelled.eval", _inspect_log(status="cancelled"), "cancelled"),
+        ("started.eval", _inspect_log(status="started"), "started"),
+        (
+            "failed.json",
+            json.dumps(
+                _inspect_json_log(status="error", header_error={"message": "boom"})
+            ).encode(),
+            "error",
+        ),
+    ]
+    for filename, payload, status_text in cases:
+        log = tmp_path / filename
+        log.write_bytes(payload)
+        with pytest.raises(ValueError) as failure:
+            inspect_logs.load(log)
+        message = str(failure.value)
+        assert filename in message
+        assert status_text in message
+        out = tmp_path / f"{filename}.csv"
+        result = runner.invoke(app, ["ingest", str(log), "--from", "inspect", "--out", str(out)])
+        assert result.exit_code != 0
+        assert not out.exists()
+
+    control = tmp_path / "success.eval"
+    control.write_bytes(_inspect_log())
+    assert len(inspect_logs.load(control).observations) == 8
+
+    header_error = tmp_path / "header-error.eval"
+    header_error.write_bytes(_inspect_log(header_error="boom"))
+    with pytest.raises(ValueError, match="header carries error"):
+        inspect_logs.load(header_error)
+
+    sample_error = tmp_path / "sample-error.eval"
+    sample_error.write_bytes(_inspect_log(sample_error={"message": "scorer crashed"}))
+    with pytest.raises(ValueError, match=r"sample 0 carries error"):
+        inspect_logs.load(sample_error)
+
+    mixed = tmp_path / "mixed"
+    mixed.mkdir()
+    (mixed / "good.eval").write_bytes(_inspect_log(model="model-a"))
+    (mixed / "bad.eval").write_bytes(
+        _inspect_log(model="model-b", status="error", header_error="boom")
+    )
+    with pytest.raises(ValueError) as failure:
+        inspect_logs.load(mixed)
+    assert "bad.eval" in str(failure.value)
+
+
+def test_promptfoo_failed_rows_are_refused_not_imported_as_zero(tmp_path: Path) -> None:
+    runner = CliRunner()
+    failed = _promptfoo_export(("model-good", "model-broken"), repeats=2)
+    for row in failed["results"]["results"]:
+        if row["provider"]["id"] == "model-broken":
+            row["success"] = False
+            row["failureReason"] = 1
+            row["error"] = "Provider error: request timed out"
+            for component in row["gradingResult"]["componentResults"]:
+                component["pass"] = False
+    failed_path = tmp_path / "failed.json"
+    failed_path.write_text(json.dumps(failed), encoding="utf-8")
+
+    out = tmp_path / "runs.csv"
+    result = runner.invoke(
+        app, ["ingest", str(failed_path), "--from", "promptfoo", "--out", str(out)]
+    )
+    assert result.exit_code == 1
+    assert "results[" in result.output
+    assert "timed out" in result.output
+    assert not out.exists()
+    with pytest.raises(ValueError, match="failed execution"):
+        promptfoo.load(failed_path)
+
+    control = _promptfoo_export(("model-good", "model-broken"), repeats=2)
+    for row in control["results"]["results"]:
+        row["success"] = True
+        for component in row["gradingResult"]["componentResults"]:
+            component["pass"] = True
+    control_path = tmp_path / "control.json"
+    control_path.write_text(json.dumps(control), encoding="utf-8")
+    loaded = promptfoo.load(control_path)
+    assert len(loaded.observations) == 16
+    assert loaded.design.observations == 16
+
+    only_good = _promptfoo_export(("model-good", "model-broken"), repeats=2)
+    keep = [row for row in only_good["results"]["results"] if row["provider"]["id"] == "model-good"]
+    good_path = tmp_path / "good.json"
+    good_path.write_text(json.dumps({"results": {"results": keep}, "config": {}}), encoding="utf-8")
+    good = promptfoo.load(good_path)
+    assert good.design.models == ("model-good",)
+    assert len(good.observations) == 8
+    with pytest.raises(ValueError, match="no observations for model 'model-broken'"):
+        compare(good, "model-good", "model-broken")
+
+    zeros = _promptfoo_export(("model-good",), repeats=2)
+    for row in zeros["results"]["results"]:
+        for component in row["gradingResult"]["componentResults"]:
+            component["score"] = 0.0
+    zeros_path = tmp_path / "zeros.json"
+    zeros_path.write_text(json.dumps(zeros), encoding="utf-8")
+    zero_set = promptfoo.load(zeros_path)
+    assert len(zero_set.observations) == 8
+    assert {observation.score for observation in zero_set.observations} == {0.0}
+
+    component_error = _promptfoo_export(("model-good",), repeats=2)
+    component_error["results"]["results"][0]["gradingResult"]["componentResults"][0]["error"] = (
+        "judge crashed"
+    )
+    error_path = tmp_path / "component-error.json"
+    error_path.write_text(json.dumps(component_error), encoding="utf-8")
+    with pytest.raises(ValueError, match=r"componentResults\[0\]\.error"):
+        promptfoo.load(error_path)
+
+    component_pass = _promptfoo_export(("model-good",), repeats=2)
+    component_pass["results"]["results"][0]["gradingResult"]["componentResults"][0]["pass"] = False
+    pass_path = tmp_path / "component-pass.json"
+    pass_path.write_text(json.dumps(component_pass), encoding="utf-8")
+    with pytest.raises(ValueError, match=r"componentResults\[0\]\.pass=false"):
+        promptfoo.load(pass_path)

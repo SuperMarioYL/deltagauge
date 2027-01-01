@@ -58,7 +58,10 @@ def _log_paths(path: Path) -> list[Path]:
 
     A directory holds both zipped ``.eval`` logs and the plain ``.json`` logs an
     explicit ``inspect log convert`` writes; skipping either would silently drop a
-    model from a multi-model comparison.
+    model from a multi-model comparison. When both representations of one log
+    (``<stem>.eval`` and ``<stem>.json``) sit in the directory, the pair is read
+    once: as the ``.eval`` when both decode to the same observations, or as an
+    actionable error when they disagree.
     """
     if path.is_dir():
         logs = sorted(
@@ -66,15 +69,48 @@ def _log_paths(path: Path) -> list[Path]:
         )
         if not logs:
             raise ValueError(f"{path}: no {LOG_SUFFIX} or {JSON_SUFFIX} logs in this directory")
-        return logs
+        return _merge_same_stem_logs(logs, path)
     if not path.is_file():
         raise FileNotFoundError(f"run data file not found: {path}")
     return [path]
 
 
+def _merge_same_stem_logs(logs: list[Path], directory: Path) -> list[Path]:
+    """Drop a converted ``.json`` twin when it decodes to the same log as its ``.eval``."""
+    by_stem: dict[str, dict[str, Path]] = {}
+    for log in logs:
+        by_stem.setdefault(log.stem, {})[log.suffix] = log
+
+    selected: list[Path] = []
+    for stem in sorted(by_stem):
+        candidates = by_stem[stem]
+        if LOG_SUFFIX in candidates and JSON_SUFFIX in candidates:
+            eval_log = candidates[LOG_SUFFIX]
+            json_log = candidates[JSON_SUFFIX]
+            if _observation_keys(eval_log) != _observation_keys(json_log):
+                raise ValueError(
+                    f"{directory}: {eval_log.name} and {json_log.name} share the stem "
+                    f"'{stem}' but hold different observations; keep one representation or "
+                    "regenerate the converted log from the .eval"
+                )
+            selected.append(eval_log)
+        else:
+            selected.extend(candidates[suffix] for suffix in LOG_SUFFIXES if suffix in candidates)
+    return selected
+
+
+def _observation_keys(log_path: Path) -> list[tuple[str, str, str, int, float]]:
+    """The observations of one log in an order-free canonical form for pair comparison."""
+    return sorted(
+        (observation.model, observation.item, observation.judge, observation.run, observation.score)
+        for observation in _observations(log_path)
+    )
+
+
 def _observations(log_path: Path) -> list[Observation]:
     """One canonical observation per scorer reading of every sample in one log."""
     spec, samples = _read_log(log_path)
+    _require_completed_log(spec, log_path)
     model = _model_of(spec, log_path)
     if not samples:
         raise ValueError(
@@ -84,6 +120,11 @@ def _observations(log_path: Path) -> list[Observation]:
     observations: list[Observation] = []
     for index, sample in enumerate(samples):
         where = f"{log_path.name}: sample {index}"
+        if _has_value(sample.get("error")):
+            raise ValueError(
+                f"{where} carries error {sample.get('error')!r}; a sample that errored has no "
+                "measurement to decompose"
+            )
         item = _item_of(sample, where)
         run = _run_of(sample.get("epoch", 1), where)
 
@@ -150,6 +191,36 @@ def _json_object(payload: bytes, description: str) -> dict[str, object]:
     if not isinstance(document, dict):
         raise ValueError(f"{description} is not a JSON object")
     return document
+
+
+def _require_completed_log(spec: dict[str, object], log_path: Path) -> None:
+    """Only a successfully completed Inspect eval log can supply a measurement design."""
+    status = spec.get("status")
+    error = spec.get("error")
+    if status != "success":
+        detail = f"status {status!r}"
+        if _has_value(error):
+            detail += f" with error {error!r}"
+        raise ValueError(
+            f"{log_path.name}: eval log is not a completed eval ({detail}); "
+            "only a log whose header status is 'success' can be measured"
+        )
+    if _has_value(error):
+        raise ValueError(
+            f"{log_path.name}: eval log header carries error {error!r} despite status 'success'; "
+            "only a log without errors can be measured"
+        )
+
+
+def _has_value(value: object) -> bool:
+    """True for a failure marker: a non-null, non-empty value."""
+    if value is None or value is False:
+        return False
+    if isinstance(value, str):
+        return bool(value.strip())
+    if isinstance(value, (list, dict)):
+        return bool(value)
+    return True
 
 
 def _model_of(spec: dict[str, object], log_path: Path) -> str:

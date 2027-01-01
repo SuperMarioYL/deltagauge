@@ -31,14 +31,49 @@ def format_share(share: float, total: float) -> str:
 
 
 def format_cell(value: str) -> str:
-    """A table cell of user data: the name's own ``|`` must not split the row."""
-    return value.replace("|", "\\|").replace("\n", " ").replace("\r", " ")
+    """A table cell of user data: its own backslash or ``|`` must not split the row."""
+    return value.replace("\\", "\\\\").replace("|", "\\|").replace("\n", " ").replace("\r", " ")
+
+
+def format_comparison(delta: float, decision_limit: float, verdict: str) -> tuple[str, str]:
+    """Render a delta and its decision limit so the printed inequality states the verdict.
+
+    Both values keep their ``format_score`` rendering unless rounding makes the
+    displayed magnitudes contradict the exact ``verdict`` (a REAL verdict shown
+    as ``-1.0`` vs ``±1.0``). In that case both are printed at one shared,
+    increasing decimal precision until the displayed comparison agrees.
+    """
+    delta_text = format_score(delta)
+    limit_text = format_score(decision_limit)
+    if _printed_verdict(float(delta_text), float(limit_text)) == verdict:
+        return delta_text, limit_text
+
+    precision = max(_decimals(delta), _decimals(decision_limit)) + 1
+    while True:
+        delta_text = f"{delta:.{precision}f}"
+        limit_text = f"{decision_limit:.{precision}f}"
+        if _printed_verdict(float(delta_text), float(limit_text)) == verdict:
+            return delta_text, limit_text
+        precision += 1
+
+
+def _decimals(value: float) -> int:
+    return 1 if abs(value) >= 1 else 3
+
+
+def _printed_verdict(delta: float, decision_limit: float) -> str:
+    return "REAL" if abs(delta) > decision_limit else "NOISE"
 
 
 def render_report(run_set: RunSet, *, data_source: str) -> str:
     """Render the error budget of ``run_set`` as Markdown."""
     budget = error_budget(run_set)
     comparisons = compare_all(run_set)
+    comparison_pairs = [
+        format_comparison(comparison.delta, comparison.decision_limit, comparison.verdict)
+        for comparison in comparisons
+    ]
+    limit_text = _displayed_limit(budget.decision_limit, comparison_pairs)
     sources = ", ".join(sorted({observation.source for observation in run_set.observations}))
     total_variance = budget.total_variation**2
 
@@ -88,7 +123,7 @@ def render_report(run_set: RunSet, *, data_source: str) -> str:
             f"- %GRR by contribution: {format_share(budget.pct_contribution, total_variance)}",
             "- %GRR by study variation: "
             f"{format_share(budget.pct_study_variation, budget.total_variation)}",
-            f"- Decision limit: ±{format_score(budget.decision_limit)}",
+            f"- Decision limit: ±{limit_text}",
             "",
             "## Verdicts",
             "",
@@ -103,32 +138,39 @@ def render_report(run_set: RunSet, *, data_source: str) -> str:
                 "| --- | --- | --- | --- | --- | --- | --- |",
             ]
         )
-        lines.extend(_verdict_row(comparison) for comparison in comparisons)
+        lines.extend(
+            _verdict_row(comparison, pair)
+            for comparison, pair in zip(comparisons, comparison_pairs, strict=True)
+        )
     else:
         lines.append(
             "This run set holds a single model, so there is no delta to judge -- "
             "the error budget above is the measurement system's own error."
         )
 
-    lines.extend(["", "## Method", "", *_method(budget), ""])
+    lines.extend(["", "## Method", "", *_method(budget, limit_text), ""])
     return "\n".join(lines)
 
 
-def _verdict_row(comparison: Delta) -> str:
-    delta = (
-        f"+{format_score(comparison.delta)}"
-        if comparison.delta > 0
-        else format_score(comparison.delta)
-    )
+def _displayed_limit(decision_limit: float, pairs: list[tuple[str, str]]) -> str:
+    """The decision limit rendered the same way as the verdict rows that print it."""
+    if not pairs:
+        return format_score(decision_limit)
+    return max((limit for _, limit in pairs), key=lambda text: len(text.partition(".")[2]))
+
+
+def _verdict_row(comparison: Delta, pair: tuple[str, str]) -> str:
+    delta_text, limit_text = pair
+    delta = f"+{delta_text}" if comparison.delta > 0 else delta_text
     return (
         f"| {format_cell(comparison.model_a)} | {format_cell(comparison.model_b)} "
         f"| {format_score(comparison.score_a)} | {format_score(comparison.score_b)} "
-        f"| {delta} | ±{format_score(comparison.decision_limit)} "
+        f"| {delta} | ±{limit_text} "
         f"| **{comparison.verdict}** |"
     )
 
 
-def _method(budget: ErrorBudget) -> list[str]:
+def _method(budget: ErrorBudget, limit_text: str) -> list[str]:
     """The estimator's assumptions, stated so a reader can challenge the number."""
     return [
         "Gauge R&R is a crossed random-effects ANOVA (AIAG MSA) over the balanced "
@@ -139,7 +181,7 @@ def _method(budget: ErrorBudget) -> list[str]:
         "below zero are clamped to zero.",
         "",
         f"The decision limit is the gauge's own 95% measurement limit "
-        f"(`z * total GRR` = ±{format_score(budget.decision_limit)}): a score delta below "
+        f"(`z * total GRR` = ±{limit_text}): a score delta below "
         "it cannot be told apart from the measurement system, and a larger one is "
         "reported as REAL. It is the instrument's resolution, not the standard error of "
         "a mean over items. Bootstrap and Bayesian estimators are out of scope for v0.1.",

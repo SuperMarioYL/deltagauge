@@ -81,6 +81,12 @@ def _observations(
         where = f"{path.name}: results[{index}]"
         if not isinstance(result, dict):
             raise ValueError(f"{where} is not an object; expected a promptfoo eval result")
+        failure = _failure_reason(result)
+        if failure is not None:
+            raise ValueError(
+                f"{where} records a failed execution ({failure}); failed executions are not "
+                "scores -- fix the provider or judge error and re-export"
+            )
 
         model = _provider_id(result.get("provider"))
         if model is None:
@@ -119,6 +125,43 @@ def _observations(
             f"{path.name}: no scored results; expected the file `promptfoo eval -o out.json` writes"
         )
     return observations
+
+
+def _failure_reason(result: dict[str, object]) -> str | None:
+    """Why a result row records a failed execution, or ``None`` when it succeeded."""
+    markers: list[str] = []
+    if result.get("success") is False:
+        markers.append("success=false")
+    if _has_value(result.get("failureReason")):
+        markers.append(f"failureReason={result['failureReason']!r}")
+    if _has_value(result.get("error")):
+        markers.append(f"error={result['error']!r}")
+
+    grading = result.get("gradingResult")
+    if isinstance(grading, dict):
+        if _has_value(grading.get("error")):
+            markers.append(f"gradingResult.error={grading['error']!r}")
+        components = grading.get("componentResults")
+        if isinstance(components, list):
+            for index, component in enumerate(components):
+                if not isinstance(component, dict):
+                    continue
+                if _has_value(component.get("error")):
+                    markers.append(f"componentResults[{index}].error={component['error']!r}")
+                if component.get("pass") is False:
+                    markers.append(f"componentResults[{index}].pass=false")
+    return ", ".join(markers) or None
+
+
+def _has_value(value: object) -> bool:
+    """True for a failure marker: a non-null, non-empty value."""
+    if value is None or value is False:
+        return False
+    if isinstance(value, str):
+        return bool(value.strip())
+    if isinstance(value, (list, dict)):
+        return bool(value)
+    return True
 
 
 def _provider_id(reference: object) -> str | None:
